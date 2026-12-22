@@ -1,0 +1,819 @@
+diff --git a/engine/src/nemochonk/ncx/ncx_conv_disk.inc b/engine/src/nemochonk/ncx/ncx_conv_disk.inc
+new file mode 100644
+index 00000000..d66b0992
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_conv_disk.inc
+@@ -0,0 +1,297 @@
++// ncx_conv_disk.inc - disk tier behind the host-RAM conversation cache (--conversation-cache-dir / --conversation-cache-gb).
++// Adapted from inkling2/ink_conv_disk.h (same file layout ideas: identity header, token ids, hashed payload, tmp + rename, size cap
++// with least-recently-used eviction, earlier turns of the same chat superseded).  A conversation the RAM cache evicts (or one larger
++// than the RAM cache) is written here instead of being dropped; a request whose prefix is only on disk reads it back into host memory
++// and goes through the normal ncx_park_restore path.  Payload is streamed piece by piece (no second in-RAM copy of a parked
++// conversation).  Conversations with pictures are written too: the KV already holds what the pictures contributed, so the file only adds
++// the signature (content hash, byte size, token count) of every picture, and a request resumes only when its pictures are the same ones.
++// The hash detects accidental damage (64-bit word mix, not cryptographic): restore only files this engine wrote.
++
++static uint64_t ncxd_hash64(const void* data, size_t n, uint64_t seed) {
++    const uint8_t* p = static_cast<const uint8_t*>(data);
++    uint64_t h = seed ^ (n * 0xC2B2AE3D27D4EB4Full);
++    size_t i = 0;
++    for (; i + 8 <= n; i += 8) {
++        uint64_t w;
++        std::memcpy(&w, p + i, 8);
++        h ^= w * 0x9E3779B185EBCA87ull;
++        h = (h << 31) | (h >> 33);
++        h *= 0xC2B2AE3D27D4EB4Full;
++    }
++    uint64_t t = 0;
++    for (size_t k = 0; i + k < n; ++k) t |= static_cast<uint64_t>(p[i + k]) << (8 * k);
++    h ^= t * 0x165667B19E3779F9ull;
++    h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 32;
++    return h;
++}
++
++class NcxConvDisk {
++public:
++    struct Entry {
++        std::filesystem::path path;
++        std::vector<int> toks;
++        std::vector<uint32_t> ck_lens;   // checkpoint lengths inside toks (each checkpoint covers toks[0, len))
++        std::vector<NcxImgSig> imgs;     // pictures of the conversation, in order
++        std::vector<uint32_t> ck_imgs;   // how many of them lie inside each checkpoint
++        uint64_t bytes = 0, stamp = 0;
++    };
++
++    bool open(const std::string& dir, uint64_t cap, const std::string& identity, std::string& err) {
++        namespace fs = std::filesystem;
++        dir_ = dir; cap_ = cap; identity_ = identity;
++        id_hash_ = ncxd_hash64(identity.data(), identity.size(), 0x9E3779B97F4A7C15ull);
++        std::error_code ec;
++        fs::create_directories(dir, ec);
++        if (!fs::is_directory(dir, ec)) { err = "cannot use the folder " + dir; return false; }
++        fs::permissions(dir, fs::perms::owner_all, ec);   // the files hold private conversations
++        std::vector<std::pair<int64_t, Entry>> found;
++        for (const auto& de : fs::directory_iterator(dir, ec)) {
++            if (!de.is_regular_file(ec)) continue;
++            const std::string name = de.path().filename().string();
++            if (name.rfind("ncxconv-", 0) != 0) continue;                                   // never touch a file that is not ours
++            if (name.size() > 4 && name.substr(name.size() - 4) == ".tmp") { fs::remove(de.path(), ec); continue; }
++            Entry e;
++            uint64_t plen = 0, phash = 0;
++            FILE* f = std::fopen(de.path().string().c_str(), "rb");
++            const bool ok = f && read_header(f, e, plen, phash) && fs::file_size(de.path(), ec) == header_bytes(e) + plen;
++            if (f) std::fclose(f);
++            if (!ok) { fs::remove(de.path(), ec); ++dropped_; continue; }
++            e.path = de.path();
++            e.bytes = (uint64_t)fs::file_size(de.path(), ec);
++            found.emplace_back((int64_t)fs::last_write_time(de.path(), ec).time_since_epoch().count(), std::move(e));
++        }
++        std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
++        for (auto& fe : found) { fe.second.stamp = ++clock_; entries_.push_back(std::move(fe.second)); }
++        make_room(0, fs::path());
++        return true;
++    }
++    size_t count() const { return entries_.size(); }
++    size_t dropped() const { return dropped_; }
++    uint64_t cap() const { return cap_; }
++    uint64_t total_bytes() const { uint64_t t = 0; for (const auto& e : entries_) t += e.bytes; return t; }
++
++    // Is a file with exactly these tokens stored?  A hit counts as a use.
++    bool has(const std::vector<int>& toks, const std::vector<NcxImgSig>& imgs) {
++        for (auto& e : entries_) if (e.toks == toks && same_imgs(e.imgs, imgs, imgs.size()) && e.imgs.size() == imgs.size()) { e.stamp = ++clock_; return true; }
++        return false;
++    }
++
++    // Best stored checkpoint for a request: the longest checkpoint (shorter than ids) whose tokens are a prefix of ids and whose pictures are
++    // the first pictures of the request, longer than min_pc.
++    bool find_best(const std::vector<int>& ids, const std::vector<uint64_t>& req_h, const std::vector<uint64_t>& req_b, int min_pc, size_t& idx, int& pc) const {
++        bool got = false;
++        for (size_t i = 0; i < entries_.size(); ++i) {
++            const auto& e = entries_[i];
++            const size_t l = ncx_lcp(e.toks, ids, e.toks.size());
++            for (size_t k = 0; k < e.ck_lens.size(); ++k) {
++                const uint32_t c = e.ck_lens[k];
++                if (c > l || c >= ids.size() || (int)c <= min_pc || (got && (int)c <= pc)) continue;
++                const std::vector<NcxImgSig> ci(e.imgs.begin(), e.imgs.begin() + e.ck_imgs[k]);
++                if (!ncx_imgs_prefix_match(ci, req_h, req_b)) continue;
++                idx = i; pc = (int)c; got = true;
++            }
++        }
++        return got;
++    }
++
++    bool save(const NcxParkedConv& p, std::string& err) {
++        namespace fs = std::filesystem;
++        for (const auto& im : p.imgs) if (!im.bytes) { err = "a picture without a signature"; return false; }  // 0/0 = unreadable file: would match any other one
++        Entry e;
++        e.toks = p.toks;
++        e.imgs = p.imgs;
++        for (const auto& c : p.ckpts) {
++            if (!ncx_imgs_match_live(c.imgs, p.imgs)) { err = "a checkpoint with other pictures"; return false; }
++            e.ck_lens.push_back((uint32_t)c.toks.size());
++            e.ck_imgs.push_back((uint32_t)c.imgs.size());
++        }
++        // payload pieces (the same split is used by load(): the hash chains over the pieces)
++        std::vector<std::vector<uint8_t>> small;
++        small.reserve(2 + p.ckpts.size());
++        std::vector<std::pair<const void*, size_t>> pieces;
++        auto add_small = [&](std::initializer_list<std::pair<const void*, size_t>> fields) {
++            small.emplace_back();
++            for (const auto& fd : fields) small.back().insert(small.back().end(), (const uint8_t*)fd.first, (const uint8_t*)fd.first + fd.second);
++            pieces.emplace_back(small.back().data(), small.back().size());
++        };
++        const int32_t sc[5] = {p.saved_len, p.mtp_mpos, p.mtp_mpos_lo, p.mtp_ring_max, p.mtp_w};
++        add_small({{sc, sizeof sc}});
++        for (const auto& c : p.ckpts) {
++            const uint8_t ok = c.mtp_ok ? 1 : 0;
++            const uint64_t bl = c.blob.size(), hl = c.hprev.size();
++            add_small({{&ok, 1}, {&bl, 8}, {&hl, 8}});
++            pieces.emplace_back(c.blob.data(), c.blob.size());
++            pieces.emplace_back(c.hprev.data(), c.hprev.size() * 2);
++        }
++        const uint64_t dl = p.dsa_kv.size(), rl = p.mtp_ring.size();
++        add_small({{&dl, 8}, {&rl, 8}});
++        pieces.emplace_back(p.dsa_kv.data(), p.dsa_kv.size());
++        pieces.emplace_back(p.mtp_ring.data(), p.mtp_ring.size());
++        uint64_t plen = 0, phash = header_seed(e);
++        for (const auto& pc : pieces) { plen += pc.second; phash = ncxd_hash64(pc.first, pc.second, phash); }
++        const uint64_t need = header_bytes(e) + plen;
++        if (need > cap_) { err = "larger than the disk cap"; return false; }
++        char name[64];
++        std::snprintf(name, sizeof name, "ncxconv-%016llx.bin", (unsigned long long)header_seed(e));
++        const fs::path final_path = fs::path(dir_) / name, tmp_path = fs::path(dir_) / (std::string(name) + ".tmp");
++        make_room(need, final_path);
++        FILE* f = std::fopen(tmp_path.string().c_str(), "wb");
++        if (!f) { err = "cannot write " + tmp_path.string(); return false; }
++        bool ok = write_header(f, e, plen, phash);
++        for (const auto& pc : pieces) ok = ok && put_big(f, pc.first, pc.second);
++        ok = (std::fclose(f) == 0) && ok;
++        std::error_code ec;
++        if (!ok) { fs::remove(tmp_path, ec); err = "write failed (disk full?)"; return false; }
++        for (size_t i = 0; i < entries_.size(); ++i) if (entries_[i].path == final_path) { entries_.erase(entries_.begin() + (long)i); break; }
++        fs::rename(tmp_path, final_path, ec);
++        if (ec) { fs::remove(tmp_path, ec); err = "cannot rename the file"; return false; }
++        // earlier turns of this chat (their tokens are a strict prefix of this one) are superseded
++        for (size_t i = 0; i < entries_.size();) {
++            const auto& o = entries_[i];
++            if (o.toks.size() < e.toks.size() && ncx_lcp(o.toks, e.toks, o.toks.size()) == o.toks.size() && ncx_imgs_match_live(o.imgs, e.imgs)) {
++                fs::remove(o.path, ec); entries_.erase(entries_.begin() + (long)i);
++            } else ++i;
++        }
++        e.path = final_path;
++        e.bytes = need;
++        e.stamp = ++clock_;
++        entries_.push_back(std::move(e));
++        return true;
++    }
++
++    // Reads entry idx into p (all checkpoints, KV, MTP ring).  A damaged file is removed.
++    bool load(size_t idx, NcxParkedConv& p, std::string& err) {
++        namespace fs = std::filesystem;
++        Entry& en = entries_[idx];
++        FILE* f = std::fopen(en.path.string().c_str(), "rb");
++        Entry hdr;
++        uint64_t plen = 0, phash = 0;
++        bool ok = f && read_header(f, hdr, plen, phash) && hdr.toks == en.toks && hdr.ck_lens == en.ck_lens && hdr.ck_imgs == en.ck_imgs &&
++                  hdr.imgs.size() == en.imgs.size() && same_imgs(hdr.imgs, en.imgs, en.imgs.size());
++        uint64_t h = header_seed(en);
++        auto rd = [&](void* dst, size_t n) { ok = ok && get_big(f, dst, n); if (ok) h = ncxd_hash64(dst, n, h); };
++        int32_t sc[5] = {0, 0, 0, 0, 0};
++        rd(sc, sizeof sc);
++        p.toks = en.toks;
++        p.imgs = en.imgs;
++        p.saved_len = sc[0]; p.mtp_mpos = sc[1]; p.mtp_mpos_lo = sc[2]; p.mtp_ring_max = sc[3]; p.mtp_w = sc[4];
++        p.ckpts.assign(en.ck_lens.size(), NcxCkpt());
++        for (size_t k = 0; ok && k < en.ck_lens.size(); ++k) {
++            NcxCkpt& c = p.ckpts[k];
++            uint8_t s[17];
++            rd(s, sizeof s);
++            if (!ok) break;
++            uint64_t bl = 0, hl = 0;
++            std::memcpy(&bl, s + 1, 8); std::memcpy(&hl, s + 9, 8);
++            if (bl > plen || hl > plen) { ok = false; break; }
++            c.mtp_ok = s[0] != 0;
++            c.toks.assign(en.toks.begin(), en.toks.begin() + std::min<size_t>(en.ck_lens[k], en.toks.size()));
++            c.imgs.assign(en.imgs.begin(), en.imgs.begin() + en.ck_imgs[k]);
++            c.blob.resize((size_t)bl);
++            rd(c.blob.data(), c.blob.size());
++            c.hprev.resize((size_t)hl);
++            rd(c.hprev.data(), c.hprev.size() * 2);
++        }
++        uint8_t t2[16];
++        rd(t2, sizeof t2);
++        uint64_t dl = 0, rl = 0;
++        if (ok) { std::memcpy(&dl, t2, 8); std::memcpy(&rl, t2 + 8, 8); if (dl > plen || rl > plen) ok = false; }
++        if (ok) { p.dsa_kv.resize((size_t)dl); rd(p.dsa_kv.data(), p.dsa_kv.size()); }
++        if (ok) { p.mtp_ring.resize((size_t)rl); rd(p.mtp_ring.data(), p.mtp_ring.size()); }
++        if (f) std::fclose(f);
++        if (!ok || h != phash) {
++            std::error_code ec;
++            fs::remove(en.path, ec);
++            entries_.erase(entries_.begin() + (long)idx);
++            ++dropped_;
++            p = NcxParkedConv();
++            err = "damaged file removed";
++            return false;
++        }
++        en.stamp = ++clock_;
++        std::error_code ec;
++        fs::last_write_time(en.path, fs::file_time_type::clock::now(), ec);   // the next start sees it as recently used
++        return true;
++    }
++
++private:
++    static constexpr char kMagic[8] = {'N', 'C', 'X', 'C', 'O', 'N', 'V', '2'};
++    uint64_t header_bytes(const Entry& e) const { return 8 + 8 + 4 + identity_.size() + 4 + e.toks.size() * 4 + 4 + e.ck_lens.size() * 8 + 4 + e.imgs.size() * 24 + 8 + 8; }
++    static bool same_imgs(const std::vector<NcxImgSig>& a, const std::vector<NcxImgSig>& b, size_t n) {
++        if (a.size() < n || b.size() < n) return false;
++        for (size_t i = 0; i < n; ++i) if (a[i].hash != b[i].hash || a[i].bytes != b[i].bytes || a[i].n_tokens != b[i].n_tokens) return false;
++        return true;
++    }
++    static std::vector<uint64_t> pack_imgs(const Entry& e) {
++        std::vector<uint64_t> v;
++        for (const auto& im : e.imgs) { v.push_back(im.hash); v.push_back(im.bytes); v.push_back((uint64_t)im.n_tokens); }
++        return v;
++    }
++    // Seed of the payload hash: identity, tokens, checkpoints and pictures, so damage in the header is found too.  Also names the file.
++    uint64_t header_seed(const Entry& e) const {
++        const auto im = pack_imgs(e);
++        uint64_t h = ncxd_hash64(e.toks.data(), e.toks.size() * sizeof(int), id_hash_);
++        h = ncxd_hash64(im.data(), im.size() * 8, h);
++        h = ncxd_hash64(e.ck_lens.data(), e.ck_lens.size() * 4, h);
++        return ncxd_hash64(e.ck_imgs.data(), e.ck_imgs.size() * 4, h);
++    }
++    static bool put(FILE* f, const void* p, size_t n) { return n == 0 || std::fwrite(p, 1, n, f) == n; }
++    static bool get(FILE* f, void* p, size_t n) { return n == 0 || std::fread(p, 1, n, f) == n; }
++    static bool put_big(FILE* f, const void* p, size_t n) {
++        const uint8_t* b = (const uint8_t*)p;
++        for (size_t o = 0; o < n; o += (64u << 20)) if (!put(f, b + o, std::min<size_t>(64u << 20, n - o))) return false;
++        return true;
++    }
++    static bool get_big(FILE* f, void* p, size_t n) {
++        uint8_t* b = (uint8_t*)p;
++        for (size_t o = 0; o < n; o += (64u << 20)) if (!get(f, b + o, std::min<size_t>(64u << 20, n - o))) return false;
++        return true;
++    }
++    bool write_header(FILE* f, const Entry& e, uint64_t plen, uint64_t phash) const {
++        const auto im = pack_imgs(e);
++        const uint32_t idlen = (uint32_t)identity_.size(), nt = (uint32_t)e.toks.size(), nc = (uint32_t)e.ck_lens.size(), ni = (uint32_t)e.imgs.size();
++        return put(f, kMagic, 8) && put(f, &id_hash_, 8) && put(f, &idlen, 4) && put(f, identity_.data(), idlen) && put(f, &nt, 4) &&
++               put(f, e.toks.data(), (size_t)nt * 4) && put(f, &nc, 4) && put(f, e.ck_lens.data(), (size_t)nc * 4) &&
++               put(f, e.ck_imgs.data(), (size_t)nc * 4) && put(f, &ni, 4) && put(f, im.data(), im.size() * 8) && put(f, &plen, 8) && put(f, &phash, 8);
++    }
++    bool read_header(FILE* f, Entry& e, uint64_t& plen, uint64_t& phash) const {
++        char magic[8];
++        uint64_t idh = 0;
++        uint32_t idlen = 0, nt = 0, nc = 0;
++        if (!get(f, magic, 8) || std::memcmp(magic, kMagic, 8) != 0 || !get(f, &idh, 8) || idh != id_hash_ || !get(f, &idlen, 4) || idlen != identity_.size()) return false;
++        std::string idb(idlen, '\0');
++        if (idlen && !get(f, &idb[0], idlen)) return false;
++        if (idb != identity_ || !get(f, &nt, 4) || nt == 0 || nt > (1u << 26)) return false;
++        e.toks.assign(nt, 0);
++        if (!get(f, e.toks.data(), (size_t)nt * 4) || !get(f, &nc, 4) || nc > 4096) return false;
++        e.ck_lens.assign(nc, 0);
++        e.ck_imgs.assign(nc, 0);
++        uint32_t ni = 0;
++        if (!get(f, e.ck_lens.data(), (size_t)nc * 4) || !get(f, e.ck_imgs.data(), (size_t)nc * 4) || !get(f, &ni, 4) || ni > 65536) return false;
++        std::vector<uint64_t> im((size_t)ni * 3);
++        if (!get(f, im.data(), im.size() * 8)) return false;
++        for (size_t i = 0; i < ni; ++i) e.imgs.push_back(NcxImgSig{im[3 * i], im[3 * i + 1], (int)im[3 * i + 2]});
++        for (uint32_t k = 0; k < nc; ++k) if (e.ck_lens[k] > nt || e.ck_imgs[k] > ni) return false;
++        return get(f, &plen, 8) && get(f, &phash, 8);
++    }
++    // Frees room for `need` bytes (the file at `keep` is replaced, not counted): least recently used entries first.
++    void make_room(uint64_t need, const std::filesystem::path& keep) {
++        std::error_code ec;
++        for (;;) {
++            uint64_t t = 0;
++            for (const auto& e : entries_) if (e.path != keep) t += e.bytes;
++            if (t + need <= cap_) return;
++            size_t v = entries_.size();
++            for (size_t i = 0; i < entries_.size(); ++i)
++                if (entries_[i].path != keep && (v == entries_.size() || entries_[i].stamp < entries_[v].stamp)) v = i;
++            if (v == entries_.size()) return;
++            std::filesystem::remove(entries_[v].path, ec);
++            entries_.erase(entries_.begin() + (long)v);
++            ++evicted_;
++        }
++    }
++    std::string dir_, identity_;
++    uint64_t cap_ = 0, id_hash_ = 0, clock_ = 0;
++    size_t dropped_ = 0, evicted_ = 0;
++    std::vector<Entry> entries_;
++};
+diff --git a/engine/src/nemochonk/ncx/ncx_kvarena.hpp b/engine/src/nemochonk/ncx/ncx_kvarena.hpp
+index eb32f95b..17eafa80 100644
+--- a/engine/src/nemochonk/ncx/ncx_kvarena.hpp
++++ b/engine/src/nemochonk/ncx/ncx_kvarena.hpp
+@@ -176,8 +176,8 @@ public:
+         size_t freed = 0;
+         while (!chunks_.empty() && chunks_.back().off >= keep) {
+             const Chunk c = chunks_.back();
++            if (a.unmap(va_ + c.off, c.size) != CUDA_SUCCESS) break;
+             chunks_.pop_back();
+-            a.unmap(va_ + c.off, c.size);
+             a.release(c.h);
+             mapped_ = c.off;
+             freed += c.size;
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 03344231..5460e9be 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -444,6 +444,10 @@ struct Engine {
+     ncx::PoolArena pool_arena;  // VMM backing for tier.d_pool when kv_elastic is on: unmaps tail hot slots to feed long-ctx KV growth
+     bool kv_elastic = false;
+     bool pool_elastic = false;
++    size_t vision_loan_bytes = 0;
++    size_t vision_pool_before = 0, vision_pool_trimmed = 0;
++    bool lend_vision_pool();
++    void restore_vision_pool();
+     NcKvType kv_type = parse_kv_type();
+     size_t kv_logged = 0;
+     cudaStream_t st = nullptr;
+@@ -2076,7 +2080,7 @@ void Engine::setup_experts() {
+     for (int attempt = 0; attempt < 8; ++attempt) {
+         const int neq = (int)std::min<size_t>(total_experts, pool_bytes / tier.slot_bytes);
+         if (neq < MIN_POOL_SLOTS) { std::fprintf(stderr, "[ncx] VRAM budget too small for the expert pool (%d slots; minimum %d)\n", neq, MIN_POOL_SLOTS); std::exit(6); }
+-        if (kv_elastic && pool_arena.init(0, pool_bytes)) {
++        if ((kv_elastic || vision_loan_bytes) && pool_arena.init(0, pool_bytes)) {
+             pool_elastic = true;
+             tier.d_pool = pool_arena.base();
+             pool_bytes = pool_arena.mapped_bytes();
+@@ -2662,6 +2666,64 @@ void Engine::restore_hot_pool_after_kv() {
+     }
+ }
+ 
++bool Engine::lend_vision_pool() {
++    if (!vision_loan_bytes || !pool_elastic || peer || pp_on || vision_pool_before) return false;
++    const size_t mapped = pool_arena.mapped_bytes();
++    const size_t scratch = (size_t)tier.nscratch * tier.slot_bytes;
++    const size_t chunk_slack = 16ull << 20;  // PoolArena rounds the loan down to whole chunks.
++    if (mapped < scratch + vision_loan_bytes + chunk_slack) return false;
++
++    CK(cudaDeviceSynchronize());
++    vision_pool_before = mapped;
++    const size_t freed = pool_arena.trim_to(mapped - vision_loan_bytes - chunk_slack);
++    vision_pool_trimmed = pool_arena.mapped_bytes();
++    if (freed < vision_loan_bytes) {
++        restore_vision_pool();
++        return false;
++    }
++    std::fprintf(stderr, "[vision-pool] lent %.0f MiB to the GPU encoder\n", freed / 1048576.0);
++    return true;
++}
++
++void Engine::restore_vision_pool() {
++    if (!vision_pool_before) return;
++    const double t0 = now_s();
++    const size_t mapped = pool_arena.grow_to(vision_pool_before);
++    const auto fetched = tier.fetch_bytes;
++    const auto disk_before = tier.ssd_reads;
++    const int old_hot = tier.nhot_active;
++    int restored = 0;
++    for (int slot = 0; slot < old_hot; ++slot) {
++        const size_t end = tier.slot_off[(size_t)slot] + tier.slot_cap[(size_t)slot];
++        if (end <= vision_pool_trimmed) continue;
++        const int g = tier.slot_g[(size_t)slot];
++        if (end > mapped) {
++            tier.nhot_active = std::min(tier.nhot_active, slot);
++            if (g >= 0) {
++                tier.res[(size_t)g] = -1;
++                tier.slot_g[(size_t)slot] = -1;
++                tier.last[(size_t)slot] = 0;
++                tab_dirty[(size_t)(g / NEXP)] = 1;
++            }
++        } else if (g >= 0) {
++            fetch_expert(g, slot, stc);
++            ++restored;
++        }
++    }
++    if (stc) CK(cudaStreamSynchronize(stc));
++    if (tier.nhot_active < old_hot) {
++        for (size_t layer = 0; layer < tab_dirty.size(); ++layer)
++            if (tab_dirty[layer]) tab_flush((int)layer);
++        CK(cudaStreamSynchronize(st));
++        std::fprintf(stderr, "[vision-pool] partial restore: hot slots %d -> %d; other experts use their RAM or pack homes\n",
++                     old_hot, tier.nhot_active);
++    }
++    tier.fetch_bytes = fetched;
++    vision_pool_before = 0;
++    std::fprintf(stderr, "[vision-pool] restored %d hot experts in %.2fs (pack reads %llu)\n",
++                 restored, now_s() - t0, (unsigned long long)(tier.ssd_reads - disk_before));
++}
++
+ bool Engine::ensure_kv_for(int tokens) {
+     if (!kv_elastic) return true;
+     const size_t target_kv = kv_arena.bytes_for((size_t)tokens);
+@@ -4568,6 +4630,8 @@ int main(int argc, char** argv) {
+     }
+     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
+     int conv_cache_mib_arg = 0, conv_cache_slots_arg = 12, conv_cache_min_tokens_arg = 1024;
++    std::string conv_cache_dir_arg;
++    double conv_cache_gb_arg = 0.0;
+     std::string predict_arg;
+     int spec_arg = -1;
+     bool no_mtp_arg = false, no_look_arg = false, no_pred_arg = false;
+@@ -4624,6 +4688,8 @@ int main(int argc, char** argv) {
+         else if (a == "--conversation-cache-mib") conv_cache_mib_arg = std::atoi(nx().c_str());
+         else if (a == "--conversation-cache-slots") conv_cache_slots_arg = std::atoi(nx().c_str());
+         else if (a == "--conversation-cache-min-tokens") conv_cache_min_tokens_arg = std::atoi(nx().c_str());
++        else if (a == "--conversation-cache-dir") conv_cache_dir_arg = nx();
++        else if (a == "--conversation-cache-gb") conv_cache_gb_arg = std::atof(nx().c_str());
+         else if (a == "--vision") vision_pack = nx();
+         else if (a == "--vision-mode") vision_mode = nx();
+         else if (a == "--image") image_path = nx();
+@@ -4720,13 +4786,20 @@ int main(int argc, char** argv) {
+         cudaMemGetInfo(&fb, &tb);
+         const double budget = (vram_cap > 0 ? std::min(vram_cap, tb / 1073741824.0) : tb / 1073741824.0);
+         vision_gpu = vision_mode == "gpu" || (vision_mode == "auto" && budget >= 22.0);
++#if !defined(STRATA_USE_HIP)
++        if (cmd == "serve" && vision_gpu && !vision_pack.empty()) {
++            const char* value = std::getenv("NCX_VISION_BORROW_MIB");
++            const long mib = value ? std::strtol(value, nullptr, 10) : 0;
++            if (mib >= 2048 && mib <= 8192) e.vision_loan_bytes = (size_t)mib << 20;
++        }
++#endif
+         if (!vision_pack.empty() && (cmd == "serve" || cmd == "image")) {
+             // PR #10403: load vision before e.load() so setup_experts() sizes the pool against its real GPU footprint.
+             std::string verr;
+             size_t vf0 = 0, vt0 = 0, vf1 = 0, vt1 = 0;
+             ncx_mem_info(&vf0, &vt0);
+             const double tl = now_s();
+-            if (!vision_enc.load(vision_pack, vision_gpu, verr)) { std::fprintf(stderr, "vision load: %s\n", verr.c_str()); return 1; }
++            if (!vision_enc.load(vision_pack, vision_gpu && !e.vision_loan_bytes, verr)) { std::fprintf(stderr, "vision load: %s\n", verr.c_str()); return 1; }
+             vision_load_s = now_s() - tl;
+             ncx_mem_info(&vf1, &vt1);
+             if (vision_enc.on_gpu()) {
+@@ -4765,8 +4838,19 @@ int main(int argc, char** argv) {
+         g_serve_spec = spec_arg >= 0 ? spec_arg : ((covered >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0);
+         if (g_serve_spec) gdp_hist_setup(e);
+         std::fprintf(stderr, "[ncx] serve: speculative decode %s (experts in VRAM %.0f%%)\n", g_serve_spec ? "on" : "off", 100.0 * covered);
++        std::string conv_identity;
++        if (!conv_cache_dir_arg.empty()) {  // what the bytes of a parked conversation depend on: this build, the model and drafter files
++            std::error_code fec;
++            conv_identity = std::string("strata-nemochonk ") + NCX_VERSION + " built " + __DATE__ + " " + __TIME__ + " model " + model + " " +
++                            std::to_string((unsigned long long)std::filesystem::file_size(model, fec)) + " dmtp " + dmtp_path;
++            if (!vision_pack.empty()) {  // the KV of a conversation with pictures also depends on the encoder that made their rows
++                const char* tile = std::getenv("NCX_VISION_QUERY_TILE");
++                conv_identity += " vision " + vision_pack + " " + std::to_string((unsigned long long)std::filesystem::file_size(vision_pack, fec)) +
++                                 " tile " + std::to_string(tile ? std::atoi(tile) : 0);
++            }
++        }
+         return run_serve_ncx(e, tmax, prefix_cache_arg != 0, max_ckpts_arg, vision_pack.empty() ? nullptr : &vision_enc,
+-                             conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg);
++                             vision_pack, conv_cache_mib_arg, conv_cache_slots_arg, conv_cache_min_tokens_arg, conv_cache_dir_arg, conv_cache_gb_arg, conv_identity);
+     }
+     if (cmd == "image") {
+         // image --vision VPACK [--vision-mode auto|gpu|cpu] --image PATH --ids-file F (prompt ids with the [IMG]=10 placeholders) --gen N
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index 1125923c..4fc8e2cd 100644
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -43,6 +43,56 @@ static bool ncx_hash_file(const std::string& path, uint64_t& hash_out, uint64_t&
+     return true;
+ }
+ 
++// Persist encoded rows only. The native checkpoints still own the conversation KV and image positions.
++static std::filesystem::path ncx_image_cache_dir(const std::string& vision_pack) {
++    const char* dir = std::getenv("NCX_IMG_DIR");
++    if (!dir || !*dir || vision_pack.empty()) return {};
++    std::error_code ec;
++    const auto size = std::filesystem::file_size(vision_pack, ec);
++    if (ec) return {};
++    const auto stamp = std::filesystem::last_write_time(vision_pack, ec).time_since_epoch().count();
++    if (ec) return {};
++    const char* tile = std::getenv("NCX_VISION_QUERY_TILE");
++    const auto version = "ncx-v1-" + std::to_string(size) + "-" + std::to_string(stamp) + "-" +
++                         std::to_string(tile ? std::atoi(tile) : 0);
++    const auto path = std::filesystem::path(dir) / version;
++    std::filesystem::create_directories(path, ec);
++    return ec ? std::filesystem::path{} : path;
++}
++
++static bool ncx_read_image_cache(const std::filesystem::path& path, std::vector<uint16_t>& rows, int& gh, int& gw) {
++    constexpr int max_grid = 1540 / 28;
++    std::ifstream in(path, std::ios::binary | std::ios::ate);
++    if (!in) return false;
++    const auto length = in.tellg();
++    int32_t grid[2] = {};
++    in.seekg(0);
++    if (!in.read(reinterpret_cast<char*>(grid), sizeof(grid)) ||
++        grid[0] <= 0 || grid[0] > max_grid || grid[1] <= 0 || grid[1] > max_grid) return false;
++    const size_t count = (size_t)grid[0] * grid[1] * 3072;
++    const size_t bytes = count * sizeof(uint16_t);
++    if (length != (std::streamoff)(sizeof(grid) + bytes)) return false;
++    rows.resize(count);
++    if (!in.read(reinterpret_cast<char*>(rows.data()), bytes)) return false;
++    gh = grid[0];
++    gw = grid[1];
++    return true;
++}
++
++static void ncx_write_image_cache(const std::filesystem::path& path, const std::vector<uint16_t>& rows, int gh, int gw) {
++    auto tmp = path;
++    tmp += ".tmp-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
++    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
++    if (!out) return;
++    const int32_t grid[] = {gh, gw};
++    out.write(reinterpret_cast<const char*>(grid), sizeof(grid));
++    out.write(reinterpret_cast<const char*>(rows.data()), rows.size() * sizeof(uint16_t));
++    out.close();
++    std::error_code ec;
++    if (out) std::filesystem::rename(tmp, path, ec);
++    if (!out || ec) std::filesystem::remove(tmp, ec);
++}
++
+ static bool ncx_imgs_prefix_match(const std::vector<NcxImgSig>& c_imgs, const std::vector<uint64_t>& req_h, const std::vector<uint64_t>& req_b) {
+     if (c_imgs.size() > req_h.size()) return false;
+     for (size_t i = 0; i < c_imgs.size(); ++i) {
+@@ -279,6 +329,8 @@ static size_t ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt&
+     return h2d_bytes;
+ }
+ 
++#include "ncx_conv_disk.inc"
++
+ // host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
+ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+     const int NC = 512;
+@@ -318,7 +370,9 @@ static std::string ncx_pct_decode(const std::string& s) {
+ }
+ 
+ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
+-                         int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
++                         const std::string& vision_pack, int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024,
++                         const std::string& conv_dir = std::string(), double conv_gb = 0.0, const std::string& conv_identity = std::string()) {
++    const auto image_cache = ncx_image_cache_dir(vision_pack);
+     struct Q {
+         std::mutex mu;
+         std::condition_variable cv;
+@@ -368,6 +422,28 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+     std::vector<std::unique_ptr<NcxParkedConv>> parked;
+     size_t parked_bytes = 0;
+     uint64_t park_clock = 0, park_evictions = 0;
++    // disk tier (ncx_conv_disk.inc): what the RAM cache would drop goes to files instead
++    NcxConvDisk disk;
++    bool disk_on = false;
++    if (conv_on && !conv_dir.empty() && conv_gb > 0.0) {
++        char idx[256];
++        std::snprintf(idx, sizeof idx, " kv=%d att_hd=%d idx_hd=%d mtp=%d w_mtp=%d", (int)e.kv_type, (int)ATT_HD, (int)IDX_HD, e.mtp.loaded ? 1 : 0, e.mtp.W_mtp);
++        std::string derr;
++        disk_on = disk.open(conv_dir, (uint64_t)(conv_gb * 1073741824.0), conv_identity + idx, derr);
++        if (disk_on) std::fprintf(stderr, "[ncx] conv-cache: disk tier ON (%s, %zu file(s), %.1f of %.1f GiB, %zu stale/damaged removed)\n",
++                                  conv_dir.c_str(), disk.count(), disk.total_bytes() / 1073741824.0, disk.cap() / 1073741824.0, disk.dropped());
++        else std::fprintf(stderr, "[ncx] conv-cache: disk tier not used: %s\n", derr.c_str());
++    }
++    auto disk_write = [&](const NcxParkedConv& p, const char* why) {
++        if (!disk_on || p.toks.empty() || disk.has(p.toks, p.imgs)) return;
++        const double tw0 = now_s();
++        std::string derr;
++        const size_t pb = p.total_bytes();
++        if (disk.save(p, derr))
++            std::fprintf(stderr, "[ncx] conv-cache: wrote %zu tokens, %zu picture(s) to disk (%s; %.1f MiB in %.2f s; %zu file(s), %.1f of %.1f GiB)\n", p.toks.size(), p.imgs.size(), why,
++                         pb / 1048576.0, now_s() - tw0, disk.count(), disk.total_bytes() / 1073741824.0, disk.cap() / 1073741824.0);
++        else std::fprintf(stderr, "[ncx] conv-cache: %zu tokens not written to disk (%s): %s\n", p.toks.size(), why, derr.c_str());
++    };
+     e.reset();
+     std::vector<float> row(VOCAB);
+     auto prune = [&]() {
+@@ -414,14 +490,29 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             }
+         }
+         const size_t need = ncx_park_need_bytes(e, e.pos, live, cur_imgs, cks);
+-        if (need > conv_cache_bytes) return;
++        if (need > conv_cache_bytes) {
++            if (disk_on) {  // larger than the whole RAM cache: straight to disk
++                NcxParkedConv big;
++                ncx_park_save(e, big, live, cur_imgs, cks);
++                disk_write(big, "larger than the RAM cache");
++            }
++            return;
++        }
+         while ((int)parked.size() >= conv_cache_slots || parked_bytes + need > conv_cache_bytes) {
+             size_t victim = parked.size();
+             for (size_t i = 0; i < parked.size(); ++i) {
+                 if (parked[i].get() == protect) continue;
+                 if (victim == parked.size() || parked[i]->used < parked[victim]->used) victim = i;
+             }
+-            if (victim == parked.size()) return;
++            if (victim == parked.size()) {
++                if (disk_on) {  // remaining RAM slots are pinned by `protect`: spill live straight to disk instead of dropping it
++                    NcxParkedConv spill;
++                    ncx_park_save(e, spill, live, cur_imgs, cks);
++                    disk_write(spill, "RAM cache pinned by restore");
++                }
++                return;
++            }
++            disk_write(*parked[victim], "evicted from the RAM cache");
+             parked_bytes -= parked[victim]->total_bytes();
+             parked.erase(parked.begin() + (long)victim);
+             ++park_evictions;
+@@ -468,11 +559,20 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         {
+             std::unique_lock<std::mutex> lk(q.mu);
+             q.cv.wait(lk, [&]() { return !q.cmds.empty() || q.eof; });
+-            if (q.cmds.empty()) break;
+-            line = q.cmds.front();
+-            q.cmds.pop_front();
++            if (q.cmds.empty()) line = "QUIT";  // stdin closed without a QUIT: same end
++            else {
++                line = q.cmds.front();
++                q.cmds.pop_front();
++            }
++        }
++        if (line == "QUIT" || line == "EXIT") {
++            if (disk_on) {  // keep the parked conversations for the next start (the live one last: newest in the use order)
++                park_live();
++                std::sort(parked.begin(), parked.end(), [](const auto& a, const auto& b) { return a->used < b->used; });
++                for (const auto& pp : parked) disk_write(*pp, "engine stopping");
++            }
++            break;
+         }
+-        if (line == "QUIT" || line == "EXIT") break;
+         if (line.rfind("GEN ", 0) != 0) continue;
+         const uint64_t gen_no = ++gen_seq;
+         auto stop_req = [&]() { return q.stop_for.load() >= gen_no; };
+@@ -565,6 +665,28 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+                 }
+             }
+         }
++        // disk tier: a longer prefix that is only on disk is read back into host memory (worth it from conv_min_tokens more than RAM has)
++        std::unique_ptr<NcxParkedConv> disk_conv;
++        if (prefix_cache && disk_on) {
++            const int have = (int)std::max(best ? best->toks.size() : 0, best_parked_ckpt ? best_parked_ckpt->toks.size() : 0);
++            size_t di = 0;
++            int dpc = 0;
++            if (disk.find_best(ids, req_img_h, req_img_b, have + conv_min_tokens, di, dpc)) {
++                const double td0 = now_s();
++                disk_conv.reset(new NcxParkedConv());
++                std::string derr;
++                if (disk.load(di, *disk_conv, derr)) {
++                    for (auto& c : disk_conv->ckpts)
++                        if ((int)c.toks.size() == dpc && ncx_imgs_prefix_match(c.imgs, req_img_h, req_img_b)) { best_parked = disk_conv.get(); best_parked_ckpt = &c; break; }
++                    std::fprintf(stderr, "[ncx] conv-cache: read %zu tokens from disk (%.1f MiB in %.2f s), resuming at %d\n",
++                                 disk_conv->toks.size(), disk_conv->total_bytes() / 1048576.0, now_s() - td0, dpc);
++                } else {
++                    std::fprintf(stderr, "[ncx] conv-cache: disk read failed: %s\n", derr.c_str());
++                    disk_conv.reset();
++                }
++            }
++            if (disk_conv && best_parked != disk_conv.get()) disk_conv.reset();
++        }
+         const bool use_parked = best_parked && best_parked_ckpt && (!best || best_parked_ckpt->toks.size() > best->toks.size());
+         const NcxCkpt* chosen = use_parked ? best_parked_ckpt : best;
+         const size_t chosen_pc = chosen ? chosen->toks.size() : 0;
+@@ -575,26 +697,80 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             const size_t img_skip = chosen ? chosen->imgs.size() : 0;
+             if (chosen) new_live_imgs = chosen->imgs;
+             std::vector<uint16_t> all;
++            size_t n10_tail = 0;
++            for (size_t i = chosen_pc; i < ids.size(); ++i) n10_tail += (ids[i] == 10);
+             size_t total_new = 0;
+             bool bad = false;
++            bool tried_gpu_vision = false;
++            std::unique_ptr<NcxVision> gpu_vision;
++            auto release_gpu_vision = [&] {
++                gpu_vision.reset();
++                e.restore_vision_pool();
++            };
+             for (size_t k = img_skip; k < image_paths.size(); ++k) {
+-                std::vector<float> chw;
+-                int ih = 0, iw = 0, gh = 0, gw = 0;
+-                std::string verr;
++                int gh = 0, gw = 0;
+                 std::vector<uint16_t> emb;
+-                if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
+-                    std::printf("ERR image_failed %s\n", verr.c_str());
++                std::filesystem::path cached;
++                if (!image_cache.empty() && req_img_b[k]) {
++                    char name[64];
++                    std::snprintf(name, sizeof(name), "%016llx-%llu.emb", (unsigned long long)req_img_h[k],
++                                  (unsigned long long)req_img_b[k]);
++                    cached = image_cache / name;
++                }
++                const double image_start = now_s();
++                const bool disk_hit = !cached.empty() && ncx_read_image_cache(cached, emb, gh, gw);
++                if (disk_hit) {
++                    std::fprintf(stderr, "[vision-cache] disk hit %dx%d in %.1f ms\n", gw, gh, (now_s() - image_start) * 1000);
++                } else {
++                    std::vector<float> chw;
++                    int ih = 0, iw = 0;
++                    std::string verr;
++                    if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw)) {
++                        std::printf("ERR image_failed cannot decode picture\n");
++                        bad = true;
++                        break;
++                    }
++                    if (!tried_gpu_vision && e.vision_loan_bytes) {
++                        tried_gpu_vision = true;
++                        if (e.lend_vision_pool()) {
++                            gpu_vision = std::make_unique<NcxVision>();
++                            if (!gpu_vision->load(vision_pack, true, verr)) {
++                                std::fprintf(stderr, "[vision-pool] GPU encoder load failed, using CPU: %s\n", verr.c_str());
++                                release_gpu_vision();
++                            }
++                        }
++                    }
++                    const double encode_start = now_s();
++                    bool done = false;
++                    if (gpu_vision) {
++                        done = gpu_vision->encode(chw.data(), ih, iw, emb, gh, gw, verr);
++                        if (!done) {
++                            std::fprintf(stderr, "[vision-pool] GPU encode failed, using CPU: %s\n", verr.c_str());
++                            release_gpu_vision();
++                        }
++                    }
++                    if (!done && !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
++                        std::printf("ERR image_failed %s\n", verr.c_str());
++                        bad = true;
++                        break;
++                    }
++                    std::fprintf(stderr, "[vision-pool] %s encoded %dx%d in %.2fs\n",
++                                 (gpu_vision || vis->on_gpu()) ? "GPU" : "CPU", iw, ih, now_s() - encode_start);
++                }
++                const int nt = gh * gw;
++                if (nt <= 0 || (size_t)nt > n10_tail - total_new || emb.size() != (size_t)nt * 3072) {
++                    std::printf("ERR image_token_count unexpected grid %dx%d for remaining %zu placeholders\n",
++                                gw, gh, n10_tail - total_new);
+                     bad = true;
+                     break;
+                 }
+-                const int nt = gh * gw;
++                if (!disk_hit && !cached.empty()) ncx_write_image_cache(cached, emb, gh, gw);
+                 total_new += (size_t)nt;
+                 all.insert(all.end(), emb.begin(), emb.end());
+                 new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], nt});
+             }
++            release_gpu_vision();
+             if (bad) { std::fflush(stdout); continue; }
+-            size_t n10_tail = 0;
+-            for (size_t i = chosen_pc; i < ids.size(); ++i) n10_tail += (ids[i] == 10);
+             if (n10_tail != total_new) {
+                 std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10_tail, total_new);
+                 std::fflush(stdout);
+@@ -635,6 +811,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             }
+             std::fprintf(stderr, "[ncx] conv-cache: restored %d tokens (%.1f MiB H2D) in %.1f ms\n",
+                          reused, h2d_bytes / 1048576.0, (now_s() - tr0) * 1000.0);
++            disk_conv.reset();  // the file stays on disk; free the host copy now
+             std::printf("RESUME %d\n", reused);
+         } else if (best) {
+             if (conv_on && live.size() > best->toks.size() && (int)(live.size() - ncx_lcp(live, ids, live.size())) >= conv_min_tokens) park_live();
+diff --git a/engine/src/nemochonk/ncx/ncx_vision.cu b/engine/src/nemochonk/ncx/ncx_vision.cu
+index b8f2d928..445e88e4 100644
+--- a/engine/src/nemochonk/ncx/ncx_vision.cu
++++ b/engine/src/nemochonk/ncx/ncx_vision.cu
+@@ -35,6 +35,7 @@ static inline rocblas_status cublasGemmStridedBatchedEx(
+ #include <chrono>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ 
+ namespace {
+@@ -364,6 +365,11 @@ struct GpuVision {
+         const size_t nn = (size_t)n * n;
+         int hc = (int)std::max<size_t>(1, std::min<size_t>(16, (size_t)(1ull << 30) / (nn * (4 + E))));
+         while (16 % hc) --hc;
++        // Limit query rows, keeping every key and value in each softmax.
++        const char* tile_env = std::getenv("NCX_VISION_QUERY_TILE");
++        const int requested = tile_env ? std::atoi(tile_env) : 0;
++        const int query_tile = requested > 0 ? std::min(requested, n) : n;
++        const size_t scores = (size_t)n * query_tile * hc;
+         size_t off = 0;
+         auto take = [&](size_t b) {
+             size_t o = off;
+@@ -373,7 +379,7 @@ struct GpuVision {
+         const size_t nd = (size_t)n * D * E, nf = (size_t)n * FF * E;
+         const size_t o_img = take((size_t)3 * h * w * 4), o_pt = take((size_t)n * 588 * E), o_hid = take(nd), o_xn = take(nd),
+                      o_q = take(nd), o_k = take(nd), o_v = take(nd), o_ao = take(nd), o_a = take(nf), o_b = take(nf),
+-                     o_s = take(nn * hc * 4), o_p = take(nn * hc * E), o_unf = take((size_t)nt * 4 * D * E),
++                     o_s = take(scores * 4), o_p = take(scores * E), o_unf = take((size_t)nt * 4 * D * E),
+                      o_mg = take((size_t)nt * D * E), o_ai = take((size_t)nt * 3072 * E), o_yo = take((size_t)nt * 3072 * E),
+                      o_ob = take((size_t)nt * 3072 * 2);
+         if (off > act_bytes) {
+@@ -408,13 +414,18 @@ struct GpuVision {
+             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(q, n, wp, d_fr);
+             k_rope<T><<<(n * 1024 + 255) / 256, 256, 0, st>>>(k, n, wp, d_fr);
+             for (int h0 = 0; h0 < 16; h0 += hc) {
+-                VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, n, n, 128, &one, k + h0 * 128, dt, 2048, 128, q + h0 * 128,
+-                                               dt, 2048, 128, &zero, S, CUDA_R_32F, n, (long long)nn, hc, ctype(),
+-                                               CUBLAS_GEMM_DEFAULT));
+-                k_softmax<T><<<(unsigned)(n * hc), 256, 0, st>>>(S, n, scale, P);
+-                VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, 128, n, n, &one, v + h0 * 128, dt, 2048, 128, P, dt, n,
+-                                               (long long)nn, &zero, ao + h0 * 128, dt, 2048, 128, hc, ctype(),
+-                                               CUBLAS_GEMM_DEFAULT));
++                for (int q0 = 0; q0 < n; q0 += query_tile) {
++                    const int rows = std::min(query_tile, n - q0);
++                    const long long stride = (long long)n * rows;
++                    const size_t query_offset = (size_t)q0 * D + h0 * 128;
++                    VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, 128, &one,
++                                                   k + h0 * 128, dt, D, 128, q + query_offset, dt, D, 128,
++                                                   &zero, S, CUDA_R_32F, n, stride, hc, ctype(), CUBLAS_GEMM_DEFAULT));
++                    k_softmax<T><<<(unsigned)(rows * hc), 256, 0, st>>>(S, n, scale, P);
++                    VCB(cublasGemmStridedBatchedEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, 128, rows, n, &one,
++                                                   v + h0 * 128, dt, D, 128, P, dt, n, stride,
++                                                   &zero, ao + query_offset, dt, D, 128, hc, ctype(), CUBLAS_GEMM_DEFAULT));
++                }
+             }
+             if (!qlinear<T>(L.wo, ao, n, q, err)) return false;
+             k_add<T><<<g_nd, 256, 0, st>>>(hid, q, (size_t)n * D);

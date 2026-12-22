@@ -1,0 +1,47 @@
+{
+ "arch": "nemochonk",
+ "family": "nemochonk",
+ "title": "NemoChonk-Nano-95B-A7B",
+ "exe": "/path/to/strata-nemochonk",
+ "model": "/path/to/NemoChonk-Nano-95B-A7B-Ultra.strata",
+ "args": [
+  "--model",
+  "/path/to/NemoChonk-Nano-95B-A7B-Ultra.strata",
+  "--ctx",
+  "262144",
+  "--cpu-experts",
+  "16"
+ ],
+ "ctx": 262144,
+ "mtp": false,
+ "mode": "single_gpu",
+ "model_name": "nemochonk",
+ "port": 9937,
+ "reasoning_effort": "low",
+ "reasoning_budget_tokens": 1500,
+ "tokenizer": "/path/to/tokenizer",
+ "drafting": "off",
+ "nemochonk_vision": "/path/to/NemoChonk-Nano-95B-A7B-Vision.strata",
+ "nemochonk_vision_device": "gpu",
+ "env": {
+  "STRATA_RAM_KEEP_GIB": "15",
+  "NCX_RAM_KEEP_GIB": "15",
+  "NCX_TMAX": "2048",
+  "NCX_PP_CHUNK": "4096",
+  "NCX_VISION_BORROW_MIB": "3712",
+  "NCX_VISION_QUERY_TILE": "1024",
+  "NCX_IMG_DIR": "/path/to/cache/pictures"
+ },
+ "user_args": [
+  "--vram-gib",
+  "16",
+  "--spec",
+  "0",
+  "--conversation-cache-mib",
+  "2048",
+  "--conversation-cache-dir",
+  "/path/to/cache/conversations",
+  "--conversation-cache-gb",
+  "12"
+ ]
+}
