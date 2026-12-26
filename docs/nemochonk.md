@@ -10,7 +10,8 @@ Model: the official Ultra pack (50.7 GB) and the Vision pack. Config: [`configs/
 | `--ctx` | 262144 | The K/V cache grows as needed, so a large limit costs little at the start |
 | `--cpu-experts` | 16 | The CPU works on experts that are not on the card |
 | `NCX_CPU_INT8` | 1 | About 5% faster writing, measured on 0.1.93 (see below) |
-| `--spec` | 0 | Drafting did not pay off with most experts in RAM |
+| `--spec` | 1 | Drafting on. On 0.1.88 we kept it at 0 |
+| `--dmtp5`, `NCX_SPEC_MTP`, `NCX_MTP_DEPTH` | the DMTP5 pack, 1, 2 | Faster in most of our tests, on 0.1.93 with 8-bit CPU experts (see below) |
 | `STRATA_RAM_KEEP_GIB`, `NCX_RAM_KEEP_GIB` | 15 | Leaves RAM for the desktop, the browser and the helpers |
 | `NCX_TMAX` | 2048 | Base batch |
 | `NCX_PP_CHUNK` | 4096 | Batch for reading long text |
@@ -63,6 +64,17 @@ On that photo the rows were bit-identical at both picture sizes we compared.
 - About 5% faster writing. Reading speed did not change.
 - The CPU results are slightly rounded: about 0.65% relative error in the engine's own unit test. Hidden codes in a long prompt (3/3), tool calls, pictures and resuming from disk all still worked.
 - Our CPU also has AVX-VNNI. With [Strata PR #10604](https://github.com/Niko1221/Strata/pull/10604) by SvenMeyer the unit test got faster, but writing did not: 56.5, 56.6, 55.9 tok/s with AVX-VNNI against 56.5, 55.8, 56.9 without it, on the same build.
+
+### With the DMTP-5 drafter
+
+Our earlier notes said drafting did not pay off with most experts in RAM. With the CPU experts in 8 bits it does, so we now run it: `--dmtp5 <DMTP5 pack> --spec 1`, `NCX_SPEC_MTP=1`, `NCX_MTP_DEPTH=2`. Same prompts as above, on the 0.1.93 build that also has Strata PRs #11142 and #10604:
+
+| | Runs, tok/s |
+|---|---|
+| `NCX_CPU_INT8=1` | 56.5, 56.6, 55.9 |
+| `NCX_CPU_INT8=1` + drafter, depth 2 | 58.8, 60.2 |
+
+It is not a win everywhere: three 500-token texts at temperature 0 averaged 55.3 tok/s with the drafter and 56.7 without. The drafter takes about 0.35 GB of VRAM.
 
 To see where the time goes, start the engine with `NCX_HT=1`: it logs the time of each step per layer. We should have done that before trying switches.
 

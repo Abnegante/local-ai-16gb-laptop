@@ -31,7 +31,7 @@ Every number here was measured on this machine unless it says otherwise. Most ar
 
 1. **Put small helpers on the E-cores.** The GPU stays free for the main model. A decision model left in VRAM (1.5 GB) was enough to stop Glimmer from starting.
 2. **Do not re-read.** With long agent conversations, reusing the conversation matters more than raw speed. Saving it to disk turned a 50 s re-read into 2.6 s.
-3. **Drafting is not always a win.** It helps when the whole model is in VRAM. With most experts in system RAM, the MTP drafter made NemoChonk slower here.
+3. **Drafting is not always a win.** It helps when the whole model is in VRAM. With most experts in system RAM, the MTP drafter made NemoChonk slower on an older engine. It became faster once the CPU experts ran in 8 bits.
 4. **Bigger prompt batches help only if they fit.** On a full card, a larger batch pushes something else out and everything slows down.
 5. **Start every comparison at the same GPU temperature.** We use 60 °C or less. A warm laptop reversed the result of one of our tests.
 6. **Test with your own work.** Benchmarks ranked LFM3 above Gemma 4 E4B for tool calls. In open Italian conversation Gemma was clearly better.
