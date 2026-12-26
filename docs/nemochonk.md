@@ -9,6 +9,7 @@ Model: the official Ultra pack (50.7 GB) and the Vision pack. Config: [`configs/
 |---|---|---|
 | `--ctx` | 262144 | The K/V cache grows as needed, so a large limit costs little at the start |
 | `--cpu-experts` | 16 | The CPU works on experts that are not on the card |
+| `NCX_CPU_INT8` | 1 | About 5% faster writing, measured on 0.1.93 (see below) |
 | `--spec` | 0 | Drafting did not pay off with most experts in RAM |
 | `STRATA_RAM_KEEP_GIB`, `NCX_RAM_KEEP_GIB` | 15 | Leaves RAM for the desktop, the browser and the helpers |
 | `NCX_TMAX` | 2048 | Base batch |
@@ -49,6 +50,21 @@ Encoder tile on one large photo, best of two runs:
 | Seconds | 16.19 | 10.85 | 8.12 | 6.67 |
 
 On that photo the rows were bit-identical at both picture sizes we compared.
+
+## CPU experts in 8 bits (26 December 2026)
+
+`NCX_CPU_INT8=1` makes the CPU compute its experts with int8 activations instead of float. It is off by default. Measured on engine 0.1.93 with our local changes and `--spec 1`, so do not compare these numbers with the 0.1.88 table above.
+
+| Same engine, 8 prompts x 800 tokens, temperature 1 | Runs, tok/s |
+|---|---|
+| Default (float) | 53.0, 53.0, 52.1, 52.8, 53.0 |
+| `NCX_CPU_INT8=1` | 55.4, 55.7 |
+
+- About 5% faster writing. Reading speed did not change.
+- The CPU results are slightly rounded: about 0.65% relative error in the engine's own unit test. Hidden codes in a long prompt (3/3), tool calls, pictures and resuming from disk all still worked.
+- Our CPU also has AVX-VNNI. With [Strata PR #10604](https://github.com/Niko1221/Strata/pull/10604) by SvenMeyer the unit test got faster, but writing did not: 56.5, 56.6, 55.9 tok/s with AVX-VNNI against 56.5, 55.8, 56.9 without it, on the same build.
+
+To see where the time goes, start the engine with `NCX_HT=1`: it logs the time of each step per layer. We should have done that before trying switches.
 
 ## Good to know
 

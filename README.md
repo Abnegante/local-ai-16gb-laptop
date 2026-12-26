@@ -4,14 +4,14 @@ Settings, measurements and patches from one machine that runs a personal assista
 
 Every number here was measured on this machine unless it says otherwise. Most are one or two runs, so read differences under about 5% as noise.
 
-**Last updated: 22 December 2026**
+**Last updated: 26 December 2026**
 
 ## The machine
 
 | | |
 |---|---|
 | GPU | NVIDIA RTX A5500 Laptop, 16 GB, Ampere (`sm_86`), PCIe Gen4 |
-| CPU | Intel i9-12950HX, 8 P-cores + 8 E-cores, 24 threads, AVX2 |
+| CPU | Intel i9-12950HX, 8 P-cores + 8 E-cores, 24 threads, AVX2 and AVX-VNNI |
 | RAM | 64 GB DDR5 |
 | OS | Ubuntu, one large model loaded at a time |
 

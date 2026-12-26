@@ -26,6 +26,7 @@
  "env": {
   "STRATA_RAM_KEEP_GIB": "15",
   "NCX_RAM_KEEP_GIB": "15",
+  "NCX_CPU_INT8": "1",
   "NCX_TMAX": "2048",
   "NCX_PP_CHUNK": "4096",
   "NCX_VISION_BORROW_MIB": "3712",
